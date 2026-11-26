@@ -40,6 +40,53 @@ using handlegraph::pos_t;
 namespace fs = std::filesystem;
 
 
+[[noreturn]] static void fail(const std::string &msg) {
+    std::cerr << "merge_tags: ERROR: " << msg << std::endl;
+    std::_Exit(EXIT_FAILURE);  // also from worker threads: a partial merge must never look finished
+}
+
+constexpr uint16_t MAX_RUN_LENGTH = 65535;
+
+// Streams the tag runs of one raw .tags file from build_tags. The file starts
+// with an 8-byte sdsl::int_vector_buffer header whose size field undercounts
+// the payload (JR-020: real runs follow the claimed end), so, like
+// convert_tags, read every byte after the header. Runs on node 0 (trailing
+// zero padding) are skipped; endmarkers come from the r-index instead.
+class TagRunStream {
+public:
+    explicit TagRunStream(const std::string &path) : in(path, std::ios::binary) {
+        in.seekg(SDSL_HEADER_BYTES);
+        if (!in) fail("cannot read " + path);
+        fill();
+    }
+
+    bool next(std::pair<pos_t, uint16_t> &run) {
+        while (true) {
+            if (pos + MAX_VARINT_BYTES > buf.size()) fill();
+            if (pos >= buf.size()) return false;
+            run = TagArray::decode_run(gbwt::ByteCode::read(buf, pos));
+            if (pos > buf.size()) fail("truncated tag run at end of file");
+            if (id(run.first) != 0) return true;
+        }
+    }
+
+private:
+    void fill() {
+        buf.erase(buf.begin(), buf.begin() + pos);
+        pos = 0;
+        size_t old = buf.size();
+        buf.resize(old + CHUNK_BYTES);
+        in.read(reinterpret_cast<char *>(buf.data() + old), CHUNK_BYTES);
+        buf.resize(old + in.gcount());
+    }
+
+    static constexpr size_t SDSL_HEADER_BYTES = 8, MAX_VARINT_BYTES = 10, CHUNK_BYTES = size_t(1) << 24;
+    std::ifstream in;
+    std::vector<gbwt::byte_type> buf;
+    size_t pos = 0;
+};
+
+
 class FileReader {
 public:
 
@@ -56,9 +103,7 @@ public:
         }
 
         // Initialize file data
-        file_positions.resize(files.size(), 0);
         file_end_reached.resize(files.size(), false);
-        file_buffers.resize(files.size());
         tag_batches.resize(files.size());
         current_index_tag_batch.resize(files.size(), 0);
         current_length_tag_batch.resize(files.size(), 0);
@@ -70,56 +115,19 @@ public:
 
     }
 
-    void print_all_tags(){
-        for (size_t i = 0; i < files.size(); i++){
-            size_t tag_tot = 0;
-            std::cerr << "File: " << files[i] << std::endl;
-            for (size_t j = 0; j < current_length_tag_batch[i]; j++){
-                std::cerr << "Tag: " << tag_batches[i][j].first << " Length: " << int(tag_batches[i][j].second) << std::endl;
-                tag_tot += tag_batches[i][j].second;
-            }
-            std::cerr << "=============Total tags: " << tag_tot << std::endl;
-        }
-    }
-
     int get_file_num(){
         return files.size();
     }
 
 
-    pos_t get_first_tag(int fileIndex) {
-//        std::cerr << "Starting tag runs of file " << files[fileIndex] << std::endl;
-//        for (size_t i = 0; i < 3; i++) {
-//            std::cerr << tag_batches[fileIndex][i].first << " " << int(tag_batches[fileIndex][i].second) << std::endl;
-//        }
-        return tag_batches[fileIndex][0].first;
-    }
-
-    void print_first_n_item(int n, int fileIndex){
-        for (int i = 0; i < n; i++){
-            std::cerr << "Tag: " << tag_batches[fileIndex][i].first << " Length: " << int(tag_batches[fileIndex][i].second) << std::endl;
-        }
-    }
-
-
-
-    void closeAllFiles() {
-        std::cerr << "Closing all files" << std::endl;
-        for (size_t i = 0; i < file_buffers.size(); i++) {
-            if (file_buffers[i].is_open()) {
-                file_buffers[i].close(); // Explicitly close the file buffer
-                std::cerr << "Closed file: " << files[i] << std::endl;
-            }
-        }
-        file_buffers.clear(); // Optionally clear the vector to release all resources
-        file_positions.clear(); // Clear positions as files are closed
-        file_end_reached.clear(); // Clear end-of-file flags
-        tag_batches.clear(); // Clear tag buffersStarting creating the request list
+    // True once every run of the file has been handed out.
+    bool exhausted(int fileIndex) const {
+        return file_end_reached[fileIndex] && current_length_tag_batch[fileIndex] == 0;
     }
 
     pos_t get_next_tag(int fileIndex) {
         if (current_length_tag_batch[fileIndex] == 0) {
-            std::cerr << "GET NEXT TAG: No more tags is possible to read from file: " << files[fileIndex] << std::endl;
+            fail("ran out of tags in " + files[fileIndex]);
         }
 
         pos_t res = tag_batches[fileIndex][current_index_tag_batch[fileIndex]].first;
@@ -151,9 +159,8 @@ public:
             while (current_extracted < requests[i]){
                 if (current_length_tag_batch[i] == 0) {
                     if (file_end_reached[i]) {
-                        std::cerr << "No more tags is possible to read from file: " << files[i] << std::endl;
-                        std::cerr << "Needed " << requests[i] << " but only extracted " << current_extracted << std::endl;
-                        break;
+                        fail("ran out of tags in " + files[i] + ": needed " + std::to_string(requests[i])
+                             + ", got " + std::to_string(current_extracted));
                     } else {
                         refill_tags();
                     }
@@ -189,30 +196,17 @@ private:
     void initializeFiles() {
         std::cerr << "Initializing files" << std::endl;
         for (size_t i = 0; i < files.size(); i++) {
-            sdsl::int_vector_buffer<8> in(files[i], std::ios::in);
-            if (!in.is_open()) {
-                throw std::runtime_error("Cannot open file: " + files[i]);
-            }
-            file_buffers[i] = std::move(in);
-
+            streams.emplace_back(std::make_unique<TagRunStream>(files[i]));
 
             // want to read batch_size of the tags from each file and store them in the tag_batches
-
             for (size_t j = 0; j < batch_size; j++) {
-                if (file_positions[i] >= file_buffers[i].size()) {
+                if (!streams[i]->next(tag_batches[i][j])) {
                     std::cerr << "End of file reached for: " << files[i] << std::endl;
                     file_end_reached[i] = true;
                     break;
                 }
-
-                auto tag_block = panindexer::TagArray::decode_run(
-                        gbwt::ByteCode::read(file_buffers[i], file_positions[i])
-                );
-                tag_batches[i][j] = tag_block;
                 current_length_tag_batch[i]++;
-
             }
-
         }
     }
 
@@ -226,18 +220,13 @@ private:
                 std::vector <std::pair<pos_t, uint16_t>> new_tags;
                 size_t new_tags_size = 0;
                 while (new_tags_size + remaining_tags < batch_size) {
-                    if (file_positions[i] >= file_buffers[i].size()) {
-                        // End of file reached, stop reading
+                    auto &slot = tag_batches[i][(current_length_tag_batch[i] + current_index_tag_batch[i]) % batch_size];
+                    if (!streams[i]->next(slot)) {
                         file_end_reached[i] = true;
                         std::cerr << "REFILL End of file reached for: " << files[i] << std::endl;
                         break;
                     }
 
-                    auto tag_block = panindexer::TagArray::decode_run(
-                            gbwt::ByteCode::read(file_buffers[i], file_positions[i])
-                    );
-
-                    tag_batches[i][(current_length_tag_batch[i] + current_index_tag_batch[i]) % batch_size] = tag_block;
                     current_length_tag_batch[i]++;
                     new_tags_size++;
                 }
@@ -275,8 +264,7 @@ private:
     std::mutex thread_mutex;                 // Mutex for thread coordination
     std::condition_variable thread_cv;       // Condition variable for thread coordination
 
-    std::vector <gbwt::size_type> file_positions;      // Current file positions
-    std::vector <sdsl::int_vector_buffer<8>> file_buffers; // File buffers for reading
+    std::vector <std::unique_ptr<TagRunStream>> streams; // one per tag file
     size_t batch_size;                      // Number of tags to read in a batch
     std::vector <size_t> current_index_tag_batch; // Current index of tag batch for each file
     std::vector <std::vector<std::pair < pos_t, uint16_t>>> tag_batches; // buffer of tags of each tag_file
@@ -286,8 +274,8 @@ private:
 
 
 // This function extract the tags starting from the starting_run first position to the starting_run + runs_per_thread last position
-void extract_tags_batch(const FastLocate &r_index, FileReader &reader, size_t thread_id, std::vector<int> comp_to_file,
-                        std::vector<size_t> seq_id_to_comp_id, std::vector<std::pair<pos_t, uint16_t>> &buffer,
+void extract_tags_batch(const FastLocate &r_index, FileReader &reader, size_t thread_id, const std::vector<int> &seq_to_file,
+                        std::vector<std::pair<pos_t, uint16_t>> &buffer,
                         size_t starting_run, size_t runs_per_thread) {
     buffer.clear();
 
@@ -325,7 +313,7 @@ void extract_tags_batch(const FastLocate &r_index, FileReader &reader, size_t th
     while (index != end_index && index != last_run_index){
         auto seq_id = r_index.seqId(index);
         // want to get the file number that is associated with the seq id
-        auto current_file = comp_to_file.at(seq_id_to_comp_id.at(seq_id));
+        auto current_file = seq_to_file[seq_id];
         index_to_file.push_back(current_file);
         request[current_file] += 1;
 
@@ -345,7 +333,7 @@ void extract_tags_batch(const FastLocate &r_index, FileReader &reader, size_t th
                 std::cerr << "last run _ index " << index << std::endl;
                 auto seq_id = r_index.seqId(index);
                 // want to get the file number that is associated with the seq id
-                auto current_file = comp_to_file.at(seq_id_to_comp_id.at(seq_id));
+                auto current_file = seq_to_file[seq_id];
                 index_to_file.push_back(current_file);
                 request[current_file] += 1;
 
@@ -375,15 +363,10 @@ void extract_tags_batch(const FastLocate &r_index, FileReader &reader, size_t th
     // traverse the index_to_file and get the tags from the run_tags
     for (size_t i = 0; i < index_to_file.size(); i++){
         if (run_tags[index_to_file[i]].empty()){
-            std::cerr << "ERROR: Run tags is empty for file " << index_to_file[i] << "skipping for now " << std::endl;
-            continue;
+            fail("no tags extracted for file " + std::to_string(index_to_file[i]));
         }
         if (run_tags[index_to_file[i]][current_index_run_tags_file[index_to_file[i]]].second == 0){
-            if (current_index_run_tags_file[index_to_file[i]] + 1 >= run_tags[index_to_file[i]].size()){
-                std::cerr << "ERROR: Must have reached the end of run tag and if there are more tags requested there is a problem" << std::endl;
-                std::cerr << "Index " << i << " index to file  " << index_to_file[i] << " and size " << index_to_file.size() << std::endl;
-                continue;
-            }
+            fail("more BWT positions than extracted tags for file " + std::to_string(index_to_file[i]));
         }
         current_tag = run_tags[index_to_file[i]][current_index_run_tags_file[index_to_file[i]]].first;
         run_tags[index_to_file[i]][current_index_run_tags_file[index_to_file[i]]].second--;
@@ -394,7 +377,7 @@ void extract_tags_batch(const FastLocate &r_index, FileReader &reader, size_t th
             temp_buffer.push_back(make_pair(current_tag, 1));
             current_index++;
         } else {
-            if (current_tag == temp_buffer[current_index - 1].first) {
+            if (current_tag == temp_buffer[current_index - 1].first && temp_buffer[current_index - 1].second < MAX_RUN_LENGTH) {
                 temp_buffer[current_index - 1].second++;
             } else {
                 temp_buffer.push_back(make_pair(current_tag, 1));
@@ -418,103 +401,153 @@ std::vector <std::string> get_files_in_dir(const std::string &directoryPath) {
     }
 
     for (const auto &entry: fs::directory_iterator(directoryPath)) {
-        if (fs::is_regular_file(entry.status())) {
+        if (fs::is_regular_file(entry.status()) && entry.path().extension() == ".tags") {
             files.push_back(entry.path().string());
         }
     }
+    std::sort(files.begin(), files.end());
 
     return files;
 }
 
 
+static void usage(const char *prog) {
+    std::cerr << "Usage: " << prog << " <whole_genome.gbz> <whole_genome.ri> <tags_dir> [-t THREADS] [-o OUTPUT]\n"
+              << "  Merge per-chromosome raw .tags (build_tags output; every *.tags in tags_dir) into one\n"
+              << "  compressed tag array for the whole-genome r-index. The per-chromosome graphs must use\n"
+              << "  the whole-genome graph's node IDs. A file may hold several components; a component\n"
+              << "  must not be split across files.\n"
+              << "  -t THREADS  worker threads (default 64)\n"
+              << "  -o OUTPUT   output file (default whole_genome_tag_array_compressed.tags)\n";
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        std::cerr << "usage: ... " << std::endl;
-        exit(0);
+    if (argc < 4) {
+        usage(argv[0]);
+        return 1;
     }
+    std::string gbz_graph = argv[1];
+    std::string r_index_file = argv[2];
+    std::string tag_array_index_dir = argv[3];
+    int threads = 64;
+    std::string filename = "whole_genome_tag_array_compressed.tags";
+    for (int i = 4; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "-t" && i + 1 < argc) {
+            threads = std::stoi(argv[++i]);
+        } else if (arg == "-o" && i + 1 < argc) {
+            filename = argv[++i];
+        } else {
+            usage(argv[0]);
+            return 1;
+        }
+    }
+    if (threads < 1) fail("-t must be at least 1");
 
 #if TIME
     auto time1 = chrono::high_resolution_clock::now();
 #endif
 
-
-    int threads = 64;
     omp_set_num_threads(threads);
-
-    std::string gbz_graph = std::string(argv[1]);
-    std::string r_index_file = std::string(argv[2]);
-    std::string tag_array_index_dir = std::string(argv[3]);
-
 
     GBZ gbz;
     cerr << "Loading the graph file" << endl;
     sdsl::simple_sds::load_from(gbz, gbz_graph);
 
-    std::cerr << "Getting the lists of tag files" << std::endl;
-    // get the list of files in the directory
     std::vector <std::string> files = get_files_in_dir(tag_array_index_dir);
-
     int number_of_file = files.size();
-
+    if (number_of_file == 0) fail("no .tags files in " + tag_array_index_dir);
     std::cerr << "The list of files are: " << std::endl;
     for (auto &file: files) {
         std::cerr << file << std::endl;
     }
 
-
     cerr << "Reading the whole genome r-index file (encoded)" << endl;
     FastLocate r_index;
     {
         std::ifstream rin(r_index_file, std::ios::binary);
-        if (!rin) {
-            std::cerr << "Cannot open r-index: " << r_index_file << std::endl;
-            std::exit(EXIT_FAILURE);
-        }
+        if (!rin) fail("cannot open r-index: " + r_index_file);
         r_index.load_encoded(rin);
     }
 
-
     std::cerr << "Finding the node to component mapping" << std::endl;
-    // finding the components
     std::unordered_map<nid_t, size_t> node_to_comp_map = node_to_component(gbz);
+    size_t number_of_comps = 0;
+    for (const auto &nc : node_to_comp_map) number_of_comps = std::max(number_of_comps, nc.second + 1);
+    const nid_t max_node_id = gbz.graph.max_node_id();
 
-    std::vector<int> file_to_comp(number_of_file);
-    std::vector<int> comp_to_file(number_of_file);
-
-    std::cerr << "Initializing the reader" << std::endl;
-    FileReader reader(files, threads, 50000000);
-    std::cerr << "Creating the mapping from comp to tag files" << std::endl;
-    // for each tag block files, we read the first block and read the first node
-    for (auto i = 0; i < number_of_file; i++) {
-        // get the component of the node of the first block
-        size_t comp = node_to_comp_map[id(reader.get_first_tag(i))];
-        std::cerr << "The component of the first block of file" << files[i] << " is " << comp << " first tag " << reader.get_first_tag(i)  << " node id is " << id(reader.get_first_tag(i)) << std::endl;
-        file_to_comp[i] = comp;
-        comp_to_file[comp] = i;
-
+    // Scan every file once: which components it covers (a chromosome graph can
+    // have several) and how many BWT positions its runs cover. This is a full
+    // extra read of the tags, but it is what lets the merge below treat any
+    // shortfall as fatal instead of silently shifting every later tag.
+    std::vector<std::vector<size_t>> file_comps(number_of_file);
+    std::vector<size_t> file_tags(number_of_file, 0);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < number_of_file; i++) {
+        TagRunStream stream(files[i]);
+        sdsl::bit_vector seen(max_node_id + 1, 0);
+        std::pair<pos_t, uint16_t> run;
+        while (stream.next(run)) {
+            nid_t node = id(run.first);
+            file_tags[i] += run.second;
+            if (node > max_node_id) fail(files[i] + " has node " + std::to_string(node) + ", not in the graph");
+            if (!seen[node]) {
+                seen[node] = 1;
+                size_t comp = node_to_comp_map.at(node);
+                if (std::find(file_comps[i].begin(), file_comps[i].end(), comp) == file_comps[i].end()) {
+                    file_comps[i].push_back(comp);
+                }
+            }
+        }
+    }
+    std::vector<int> comp_to_file(number_of_comps, -1);
+    for (int i = 0; i < number_of_file; i++) {
+        for (size_t comp : file_comps[i]) {
+            if (comp_to_file[comp] != -1) {
+                fail("component " + std::to_string(comp) + " has tags in both " + files[comp_to_file[comp]] + " and " + files[i]);
+            }
+            comp_to_file[comp] = i;
+        }
+        std::cerr << files[i] << ": " << file_comps[i].size() << " components, " << file_tags[i] << " tags" << std::endl;
     }
 
-
-    std::cerr << "The mapping from comp to tag files is done" << std::endl;
-
-
+    // Map each sequence to its tag file; a sequence's BWT positions (excluding
+    // its endmarker) number its length in bp, so each file must hold exactly
+    // the summed length of its sequences.
     auto total_strings = r_index.tot_strings();
-    std::vector<size_t> seq_id_to_comp_id;
-    seq_id_to_comp_id.resize(total_strings);
-
-
-
-    // TODO: make this multithreaded
-    // get the first node of each path and get the component id of the node
+    std::vector<int> seq_to_file(total_strings, -1);
+    std::vector<size_t> seq_length(total_strings, 0);
 #pragma omp parallel for
     for (size_t i = 0; i < total_strings; i++) {
         auto seq_graph_nodes = gbz.index.extract(i);
+        for (auto node : seq_graph_nodes) {
+            seq_length[i] += gbz.graph.get_length(gbz.graph.get_handle(gbwt::Node::id(node)));
+        }
         if (!seq_graph_nodes.empty()) {
-            size_t node_id = gbwt::Node::id(seq_graph_nodes[0]);
-            seq_id_to_comp_id[i] = node_to_comp_map.at(node_id);
+            seq_to_file[i] = comp_to_file[node_to_comp_map.at(gbwt::Node::id(seq_graph_nodes[0]))];
         }
     }
-    std::cerr << "The mapping from seq id to comp id is done" << std::endl;
+    std::vector<size_t> expected_tags(number_of_file, 0);
+    for (size_t i = 0; i < total_strings; i++) {
+        if (seq_length[i] == 0) continue;
+        if (seq_to_file[i] == -1) fail("sequence " + std::to_string(i) + " is in a component with no tag file");
+        expected_tags[seq_to_file[i]] += seq_length[i];
+    }
+    for (int i = 0; i < number_of_file; i++) {
+        if (file_tags[i] != expected_tags[i]) {
+            fail(files[i] + " has " + std::to_string(file_tags[i]) + " tags, but its sequences cover "
+                 + std::to_string(expected_tags[i]) + " BWT positions");
+        }
+    }
+    size_t total_expected = 0;
+    for (size_t n : expected_tags) total_expected += n;
+    if (total_expected + total_strings != r_index.get_sequence_size()) {
+        fail("sequence lengths cover " + std::to_string(total_expected) + " positions plus " + std::to_string(total_strings)
+             + " endmarkers, but the r-index has " + std::to_string(r_index.get_sequence_size()));
+    }
+    std::cerr << "The mapping from sequences to tag files is done" << std::endl;
+
+    FileReader reader(files, threads, 50000000);
 
 
     // note that the first #num_seq tags are correspond to the ENDMARKERs
@@ -536,10 +569,9 @@ int main(int argc, char **argv) {
     std::vector<std::vector<std::pair<pos_t, uint16_t>>> thread_buffers(threads);
 
 
-    const std::string filename = "whole_genome_tag_array_compressed.tags";
     const std::string encoded_runs_path = filename + ".encoded_runs.tmp";
-    const std::string encoded_starts_file = "encoded_starts.bin";
-    const std::string bwt_intervals_file = "bwt_intervals.bin";
+    const std::string encoded_starts_file = filename + ".encoded_starts.tmp";
+    const std::string bwt_intervals_file = filename + ".bwt_intervals.tmp";
 
     // Check if the file exists and delete it
     if (std::filesystem::exists(filename)) {
@@ -635,11 +667,6 @@ int main(int argc, char **argv) {
 
 
     // Determine maximum node id to compute width for encoded runs
-    nid_t max_node_id = 0;
-    auto weak_components = gbwtgraph::weakly_connected_components(gbz.graph);
-    for (const auto& comp : weak_components) {
-        for (nid_t nid : comp) { if (nid > max_node_id) max_node_id = nid; }
-    }
     size_t node_bits = sdsl::bits::hi(max_node_id) + 1;
     size_t width_bits = 10 + 1 + node_bits;
     tag_array.begin_encoded_runs_sdsl(encoded_runs_path, width_bits);
@@ -674,11 +701,11 @@ int main(int argc, char **argv) {
         auto seq_id = r_index.seqId(first);
 //        std::cerr << "Seq id " << seq_id << std::endl;
         // want to get the file number that is associated with the seq id
-        auto current_file = comp_to_file[seq_id_to_comp_id[seq_id]];
+        auto current_file = seq_to_file[seq_id];
 
         auto temp_tag = reader.get_next_tag(current_file);
 
-        if (temp_tag_runs.back().first == temp_tag){
+        if (temp_tag_runs.back().first == temp_tag && temp_tag_runs.back().second < MAX_RUN_LENGTH){
             temp_tag_runs.back().second += 1;
             if (first == end){
                 tag_count += temp_tag_runs.back().second;
@@ -753,7 +780,7 @@ int main(int argc, char **argv) {
     cerr << "Merging tags and creating the whole genome tag array indexing" << endl;
     for (size_t to_read = 0; to_read < threads && starting_run < r_index.tot_runs(); to_read++) {
         threads_list.emplace_back(extract_tags_batch, std::ref(r_index), std::ref(reader), to_read,
-                                  comp_to_file, seq_id_to_comp_id,
+                                  std::cref(seq_to_file),
                                   std::ref(thread_buffers[to_read]), starting_run, run_per_thread);
         starting_run += run_per_thread;
     }
@@ -775,7 +802,7 @@ int main(int argc, char **argv) {
 
         if (to_write + threads < number_of_jobs) {
             threads_list[thread_id] = std::thread(extract_tags_batch, std::ref(r_index), std::ref(reader), thread_id,
-                                                  comp_to_file, seq_id_to_comp_id,
+                                                  std::cref(seq_to_file),
                                                   std::ref(thread_buffers[thread_id]), starting_run, run_per_thread);
             starting_run += run_per_thread;
         }
@@ -788,7 +815,8 @@ int main(int argc, char **argv) {
 
         std::vector<gbwt::byte_type> encoded_runs;
 
-        if (current_tags[0].first == previous_last_run.first) {
+        if (current_tags[0].first == previous_last_run.first
+            && size_t(current_tags[0].second) + previous_last_run.second <= MAX_RUN_LENGTH) {
             current_tags[0].second += previous_last_run.second;
         } else {
             std::vector<std::pair<pos_t, uint16_t>> temp = {previous_last_run};
@@ -860,6 +888,10 @@ int main(int argc, char **argv) {
     std::cerr << "Total tags count run " << tag_run_count << std::endl;
     std::cerr << "Total length of encoded runs " << start_pos + 1 << std::endl;
     std::cerr << "Saving the start of runs every " << encoded_start_every_k_run << " which lead to " << encoded_start_ones << " 1s in the start sd_vector" << std::endl;
+
+    for (int i = 0; i < number_of_file; i++) {
+        if (!reader.exhausted(i)) fail("tags left over in " + files[i] + " after the last BWT position");
+    }
 
     tag_array.merge_compressed_files_sdsl(filename, encoded_starts_file, bwt_intervals_file);
     std::cerr << "Index files merged and ready to use!" << std::endl;
